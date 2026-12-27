@@ -25,9 +25,15 @@ ISIM="${2:-kayit_$(date +%Y%m%d_%H%M%S)}"
 HEDEF="${HOME}/kayitlar/${ISIM}"
 
 TOPIKLER=(/scan /odom /joint_states /tf /tf_static /robot_description)
+OPSIYONEL=(/wheel_odom /imu/data_raw /odometry/filtered /amcl_pose /cmd_vel /clock /ground_truth/odom /base/ground_truth /localization/status)
 # Kaydin ise yaramasi icin bunlarin canli olmasi sart. /tf_static ve
 # /robot_description tek seferlik yayinlandigi icin listede degil.
-ZORUNLU=(/scan /odom /tf)
+if [ "${LOC_DATA_MODE:-0}" = "1" ]; then
+    ZORUNLU=(/scan /wheel_odom /tf)
+    TOPIKLER=(/scan /wheel_odom /joint_states /tf /tf_static /robot_description)
+else
+    ZORUNLU=(/scan /odom /tf)
+fi
 
 echo "Topikler kontrol ediliyor..."
 mevcut="$(ros2 topic list 2>/dev/null)"
@@ -61,9 +67,16 @@ for t in "${ZORUNLU[@]}"; do
     fi
 done
 
+for t in "${OPSIYONEL[@]}"; do
+    if grep -qx -- "$t" <<< "$mevcut"; then
+        TOPIKLER+=("$t")
+    fi
+done
+
 mkdir -p "$(dirname "$HEDEF")"
 echo
 echo "Kayit basliyor: ${HEDEF}"
+echo "Topikler: ${TOPIKLER[*]}"
 
 # stdin MUTLAKA /dev/null olmali. "ros2 bag record" SPACE ile duraklatma
 # ozelligi icin terminal ayarlarini degistirmeye calisiyor (tcsetattr).

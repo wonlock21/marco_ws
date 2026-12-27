@@ -18,6 +18,9 @@ install(PROGRAMS
   scripts/slam_test_drive.py
   scripts/slam_acceptance.py
   scripts/ground_truth_pose.py
+  scripts/wheel_error_injector.py
+  scripts/kalman_lstm_drive.py
+  scripts/kalman_lstm_recorder.py
   scripts/amcl_initial_pose.py
   scripts/amcl_test_drive.py
   scripts/amcl_acceptance.py
@@ -32,6 +35,9 @@ if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(test_mapping_localization_managers
     test/test_mapping_localization_managers.py
+  )
+  ament_add_pytest_test(test_kalman_lstm_data_tools
+    test/test_kalman_lstm_data_tools.py
   )
 endif()
 

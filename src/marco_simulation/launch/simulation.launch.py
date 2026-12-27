@@ -47,40 +47,77 @@ def gazebo_gui(context):
     )])]
 
 
+def _as_bool(context, name):
+    return LaunchConfiguration(name).perform(context).lower() in ('true', '1', 'yes', 'on')
+
+
+def _build_simulation_nodes(context, xacro_file, rviz_config):
+    use_sim_time = LaunchConfiguration('use_sim_time')
+    publish_ideal_odom = _as_bool(context, 'publish_ideal_odom')
+    enable_sim_imu = _as_bool(context, 'enable_sim_imu')
+    bridge_wheel_odom = _as_bool(context, 'bridge_wheel_odom')
+    bridge_ground_truth_raw = _as_bool(context, 'bridge_ground_truth_raw')
+
+    robot_description = ParameterValue(
+        Command([
+            'xacro ', xacro_file,
+            ' publish_ideal_odom:=', 'true' if publish_ideal_odom else 'false',
+            ' enable_sim_imu:=', 'true' if enable_sim_imu else 'false',
+            ' wheel_mu:=', LaunchConfiguration('wheel_mu'),
+            ' caster_mu:=', LaunchConfiguration('caster_mu'),
+        ]),
+        value_type=str,
+    )
+    rsp = Node(package='robot_state_publisher', executable='robot_state_publisher',
+               parameters=[{'robot_description': robot_description, 'use_sim_time': use_sim_time}],
+               output='screen')
+    bridge_args = [
+        '/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock',
+        '/cmd_vel@geometry_msgs/msg/Twist]gz.msgs.Twist',
+        '/scan@sensor_msgs/msg/LaserScan[gz.msgs.LaserScan',
+        '/camera/image_raw@sensor_msgs/msg/Image[gz.msgs.Image',
+        '/camera/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo',
+        '/camera_rear/image_raw@sensor_msgs/msg/Image[gz.msgs.Image',
+        '/camera_rear/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo',
+        '/model/marco/pose@tf2_msgs/msg/TFMessage[gz.msgs.Pose_V',
+        '/world/marco_test/dynamic_pose/info@tf2_msgs/msg/TFMessage[gz.msgs.Pose_V',
+        '/world/marco_test/stats@ros_gz_interfaces/msg/WorldStatistics[gz.msgs.WorldStatistics',
+        '/world/marco_test/model/marco/joint_state@sensor_msgs/msg/JointState[gz.msgs.Model',
+    ]
+    if bridge_wheel_odom:
+        bridge_args.append('/wheel_odom@nav_msgs/msg/Odometry[gz.msgs.Odometry')
+    if publish_ideal_odom:
+        # Ideal pose-based odometry/TF only when explicitly enabled. In Kalman+LSTM
+        # dataset mode (publish_ideal_odom:=false) neither is bridged, preventing
+        # physical Gazebo pose leakage into EKF, AMCL, or model inputs.
+        bridge_args.extend([
+            '/odom@nav_msgs/msg/Odometry[gz.msgs.Odometry',
+            '/tf@tf2_msgs/msg/TFMessage[gz.msgs.Pose_V',
+        ])
+    if bridge_ground_truth_raw:
+        bridge_args.append('/ground_truth/raw@tf2_msgs/msg/TFMessage[gz.msgs.Pose_V')
+    if enable_sim_imu:
+        bridge_args.append('/imu/data_raw@sensor_msgs/msg/Imu[gz.msgs.IMU')
+
+    bridge = Node(package='ros_gz_bridge', executable='parameter_bridge', output='screen',
+                  arguments=bridge_args,
+                  remappings=[('/world/marco_test/model/marco/joint_state', '/joint_states')])
+    return [rsp, bridge]
+
+
 def generate_launch_description():
     share = get_package_share_directory('marco_simulation')
     world = os.path.join(share, 'worlds', 'marco_test.sdf')
     xacro_file = os.path.join(share, 'urdf', 'marco_sim.urdf.xacro')
     rviz_config = os.path.join(share, 'config', 'marco_simulation.rviz')
     use_sim_time = LaunchConfiguration('use_sim_time')
-    robot_description = ParameterValue(Command(['xacro ', xacro_file]), value_type=str)
     # Fortress discovery records can outlive a server briefly.  A per-launch
     # partition prevents a later spawn request from reaching an old world.
     ign_partition = 'marco_sim_%d' % os.getpid()
 
-    rsp = Node(package='robot_state_publisher', executable='robot_state_publisher',
-               parameters=[{'robot_description': robot_description, 'use_sim_time': use_sim_time}],
-               output='screen')
     spawn = Node(package='ros_gz_sim', executable='create', output='screen',
                  arguments=['-name', 'marco', '-topic', 'robot_description',
                             '-x', '0', '-y', '0', '-z', '0'])
-    bridge = Node(package='ros_gz_bridge', executable='parameter_bridge', output='screen',
-                  arguments=[
-                      '/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock',
-                      '/cmd_vel@geometry_msgs/msg/Twist]gz.msgs.Twist',
-                      '/odom@nav_msgs/msg/Odometry[gz.msgs.Odometry',
-                      '/scan@sensor_msgs/msg/LaserScan[gz.msgs.LaserScan',
-                      '/camera/image_raw@sensor_msgs/msg/Image[gz.msgs.Image',
-                      '/camera/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo',
-                      '/camera_rear/image_raw@sensor_msgs/msg/Image[gz.msgs.Image',
-                      '/camera_rear/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo',
-                      '/tf@tf2_msgs/msg/TFMessage[gz.msgs.Pose_V',
-                      '/model/marco/pose@tf2_msgs/msg/TFMessage[gz.msgs.Pose_V',
-                      '/world/marco_test/dynamic_pose/info@tf2_msgs/msg/TFMessage[gz.msgs.Pose_V',
-                      '/world/marco_test/stats@ros_gz_interfaces/msg/WorldStatistics[gz.msgs.WorldStatistics',
-                      '/world/marco_test/model/marco/joint_state@sensor_msgs/msg/JointState[gz.msgs.Model',
-                  ],
-                  remappings=[('/world/marco_test/model/marco/joint_state', '/joint_states')])
     rviz = Node(package='rviz2', executable='rviz2', arguments=['-d', rviz_config],
                 parameters=[{'use_sim_time': use_sim_time}],
                 condition=IfCondition(LaunchConfiguration('simulation_rviz')), output='screen')
@@ -122,7 +159,26 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'use_sim_time', default_value='true',
             description='Use the Gazebo simulation clock in ROS nodes.'),
-        OpaqueFunction(function=gazebo_server, args=[world]), rsp, bridge,
+        DeclareLaunchArgument(
+            'publish_ideal_odom', default_value='true',
+            description='Publish and bridge Gazebo OdometryPublisher /odom and /tf. Set false to prevent GT leakage.'),
+        DeclareLaunchArgument(
+            'bridge_wheel_odom', default_value='true',
+            description='Bridge DiffDrive /wheel_odom from Gazebo to ROS 2.'),
+        DeclareLaunchArgument(
+            'bridge_ground_truth_raw', default_value='false',
+            description='Bridge measurement-only /ground_truth/raw PosePublisher topic.'),
+        DeclareLaunchArgument(
+            'enable_sim_imu', default_value='false',
+            description='Enable simulated IMU sensor on imu_link and bridge /imu/data_raw.'),
+        DeclareLaunchArgument(
+            'wheel_mu', default_value='1.2',
+            description='Drive wheel friction coefficient mu1/mu2 in Gazebo.'),
+        DeclareLaunchArgument(
+            'caster_mu', default_value='0.02',
+            description='Caster wheel friction coefficient mu1/mu2 in Gazebo.'),
+        OpaqueFunction(function=gazebo_server, args=[world]),
+        OpaqueFunction(function=_build_simulation_nodes, args=[xacro_file, rviz_config]),
         TimerAction(period=2.0, actions=[spawn]),
         TimerAction(period=4.0, actions=[rviz]),
         TimerAction(period=5.0, actions=[drive]),

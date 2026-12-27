@@ -22,6 +22,7 @@ karsilastirildiginda Faz 3 ve Faz 5 kabul kriterleri olculebilir hale gelir.
 from __future__ import annotations
 
 import math
+import random
 
 from . import protocol as p
 
@@ -44,6 +45,14 @@ class FakeStm32:
         slip_factor: float = 0.0,
         wheel_scale_error_left: float = 0.0,
         wheel_scale_error_right: float = 0.0,
+        longitudinal_slip_left: float = 0.0,
+        longitudinal_slip_right: float = 0.0,
+        encoder_noise_std_ticks: float = 0.0,
+        imu_yaw_bias_deg: float = 0.0,
+        imu_yaw_drift_deg_per_s: float = 0.0,
+        imu_yaw_noise_deg: float = 0.0,
+        seed: int | None = None,
+        apply_scale_to_wheel_speed: bool = False,
     ) -> None:
         self.wheel_radius = wheel_radius
         self.wheel_separation = wheel_separation
@@ -52,6 +61,14 @@ class FakeStm32:
         self.odometry_period = odometry_period
         self.status_period = status_period
         self.slip_factor = slip_factor
+        self.longitudinal_slip_left = longitudinal_slip_left
+        self.longitudinal_slip_right = longitudinal_slip_right
+        self.encoder_noise_std_ticks = encoder_noise_std_ticks
+        self.imu_yaw_bias_deg = imu_yaw_bias_deg
+        self.imu_yaw_drift_deg_per_s = imu_yaw_drift_deg_per_s
+        self.imu_yaw_noise_deg = imu_yaw_noise_deg
+        self.apply_scale_to_wheel_speed = apply_scale_to_wheel_speed
+        self._rng = random.Random(seed)
 
         self._meters_per_tick = (2.0 * math.pi * wheel_radius) / ticks_per_rev
         self._scale_left = 1.0 + wheel_scale_error_left
@@ -184,16 +201,26 @@ class FakeStm32:
             self._next_odometry_at = self._schedule(
                 self._next_odometry_at, self.odometry_period, now
             )
+            elapsed = self._now - (self._started_at or self._now)
+            imu_yaw = (
+                math.degrees(self.true_theta)
+                + self.imu_yaw_bias_deg
+                + self.imu_yaw_drift_deg_per_s * elapsed
+            )
+            if self.imu_yaw_noise_deg > 0.0:
+                imu_yaw += self._rng.gauss(0.0, self.imu_yaw_noise_deg)
+            speed_scale_l = self._scale_left if self.apply_scale_to_wheel_speed else 1.0
+            speed_scale_r = self._scale_right if self.apply_scale_to_wheel_speed else 1.0
             out += p.encode_odometry(
                 p.OdometryFrame(
                     timestamp_us=self._timestamp_us(),
                     left_ticks=self.left_ticks,
                     right_ticks=self.right_ticks,
-                    left_mm_s=int(round(self._actual_left * 1000.0)),
-                    right_mm_s=int(round(self._actual_right * 1000.0)),
+                    left_mm_s=int(round(self._actual_left * speed_scale_l * 1000.0)),
+                    right_mm_s=int(round(self._actual_right * speed_scale_r * 1000.0)),
                     # Gercek firmware paketindeki imu_yaw, arac duzlemindeki
                     # donus acisi olarak kullaniliyor.
-                    imu_yaw_deg=math.degrees(self.true_theta),
+                    imu_yaw_deg=imu_yaw,
                 )
             )
 
@@ -246,11 +273,12 @@ class FakeStm32:
         distance_left = self._actual_left * dt
         distance_right = self._actual_right * dt
 
-        # Gercek hareket: kayma varsa donus bileseni azalir ama tekerlek doner.
-        effective_left = distance_left
-        effective_right = distance_right
+        # Gercek hareket: boylamsal ve donus kaymasi uygulanir, encoder tekerin
+        # kendi donusunu olcmeye devam eder.
+        effective_left = distance_left * (1.0 - self.longitudinal_slip_left)
+        effective_right = distance_right * (1.0 - self.longitudinal_slip_right)
         if self.slip_factor > 0.0:
-            rotation = 0.5 * (distance_right - distance_left)
+            rotation = 0.5 * (effective_right - effective_left)
             loss = rotation * self.slip_factor
             effective_left += loss
             effective_right -= loss
@@ -271,6 +299,9 @@ class FakeStm32:
         # Encoder tekerlegin kendi donusunu olcer, zemindeki gercek hareketi degil.
         self._tick_accum_left += (distance_left * self._scale_left) / self._meters_per_tick
         self._tick_accum_right += (distance_right * self._scale_right) / self._meters_per_tick
+        if self.encoder_noise_std_ticks > 0.0:
+            self._tick_accum_left += self._rng.gauss(0.0, self.encoder_noise_std_ticks)
+            self._tick_accum_right += self._rng.gauss(0.0, self.encoder_noise_std_ticks)
 
         whole_left = int(self._tick_accum_left)
         whole_right = int(self._tick_accum_right)

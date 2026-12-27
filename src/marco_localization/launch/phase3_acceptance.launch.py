@@ -24,13 +24,16 @@ def setup(context, *args, **kwargs):
     scenario = LaunchConfiguration("scenario").perform(context)
     rviz_enabled = LaunchConfiguration("rviz").perform(context)
     scenarios = {
-        "nominal": ("0.0", "0.0", "0.0"),
-        "scale_error": ("0.05", "0.05", "0.0"),
-        "separation_error": ("0.0", "0.0", "0.520"),
+        "nominal": ("0.0", "0.0", "0.0", "0.0"),
+        "scale_error": ("0.05", "0.05", "0.0", "0.0"),
+        "separation_error": ("0.0", "0.0", "0.520", "0.0"),
+        "slip": ("0.0", "0.0", "0.0", "0.15"),
     }
     if scenario not in scenarios:
-        raise ValueError("scenario nominal/scale_error/separation_error olmali")
-    left, right, actual_separation = scenarios[scenario]
+        raise ValueError("scenario nominal/scale_error/separation_error/slip olmali")
+    left, right, actual_separation, default_slip = scenarios[scenario]
+    slip_arg = LaunchConfiguration("fake_slip_factor").perform(context)
+    effective_slip = slip_arg if slip_arg != "" else default_slip
     share = get_package_share_directory("marco_localization")
 
     localization = IncludeLaunchDescription(
@@ -38,14 +41,17 @@ def setup(context, *args, **kwargs):
         launch_arguments={
             "sahte": "true", "rviz": "false", "lidar": "false",
             "imu": LaunchConfiguration("imu"),
+            "fake_slip_factor": effective_slip,
             "fake_wheel_scale_error_left": left,
             "fake_wheel_scale_error_right": right,
             "fake_wheel_separation_actual": actual_separation,
         }.items(),
     )
+    # base_driver already publishes /imu/data_raw from FakeStm32. Only launch
+    # fake_imu.py when explicitly requested to avoid a duplicate publisher.
     fake_imu = Node(
         package="marco_localization", executable="fake_imu.py", output="screen",
-        condition=IfCondition(LaunchConfiguration("imu")),
+        condition=IfCondition(LaunchConfiguration("use_fake_imu_node")),
     )
     rviz = Node(
         package="rviz2", executable="rviz2",
@@ -85,6 +91,12 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("rviz", default_value="true"),
         DeclareLaunchArgument("imu", default_value="false"),
+        DeclareLaunchArgument(
+            "use_fake_imu_node",
+            default_value="false",
+            description="Only enable if base_driver is not publishing /imu/data_raw.",
+        ),
+        DeclareLaunchArgument("fake_slip_factor", default_value=""),
         DeclareLaunchArgument("scenario", default_value="nominal"),
         DeclareLaunchArgument("run_test", default_value="true"),
         DeclareLaunchArgument("distance", default_value="10.0"),
