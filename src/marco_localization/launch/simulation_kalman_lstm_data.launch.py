@@ -6,8 +6,16 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction, TimerAction
+from launch.actions import (
+    DeclareLaunchArgument,
+    IncludeLaunchDescription,
+    OpaqueFunction,
+    RegisterEventHandler,
+    Shutdown,
+    TimerAction,
+)
 from launch.conditions import IfCondition
+from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -145,9 +153,16 @@ def _setup(context):
             "speed_scale": ParameterValue(LaunchConfiguration("speed_scale"), value_type=float),
         }],
     )
+    on_recorder_exit = RegisterEventHandler(
+        OnProcessExit(
+            target_action=recorder,
+            on_exit=[Shutdown(reason="Kalman+LSTM recording completed and verified")],
+        )
+    )
     actions.extend([
         TimerAction(period=6.0, actions=[recorder]),
         TimerAction(period=12.0, actions=[drive]),
+        on_recorder_exit,
     ])
     return actions
 

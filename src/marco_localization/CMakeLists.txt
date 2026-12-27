@@ -21,6 +21,7 @@ install(PROGRAMS
   scripts/wheel_error_injector.py
   scripts/kalman_lstm_drive.py
   scripts/kalman_lstm_recorder.py
+  scripts/run_gazebo_kalman_lstm_suite.sh
   scripts/amcl_initial_pose.py
   scripts/amcl_test_drive.py
   scripts/amcl_acceptance.py

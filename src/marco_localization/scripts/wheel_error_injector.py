@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inject reproducible wheel/encoder errors onto /wheel_odom without touching GT."""
+"""Inject reproducible wheel/encoder errors onto /wheel_odom while preserving original timestamps."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ class WheelErrorConfig:
 
 
 class WheelErrorInjectorCore:
-    """Pure-Python wheel odometry error injector (ROS-independent)."""
+    """Pure-Python wheel odometry error injector preserving original measurement stamps."""
 
     def __init__(self, config: WheelErrorConfig) -> None:
         if config.wheel_separation_nominal <= 0.0 or config.wheel_separation_actual <= 0.0:
@@ -49,21 +49,53 @@ class WheelErrorInjectorCore:
         self._y = 0.0
         self._yaw = 0.0
         self._burst_until = -math.inf
-        self._delay_queue: deque[tuple[float, float, float, float, float, float]] = deque()
+        self._delay_queue: deque[tuple[float, int, float, float, float, float, float]] = deque()
 
-    def process(self, t_s: float, vx: float, wz: float) -> tuple[float, float, float, float, float, float] | None:
-        """Consume clean (t_s, vx, wz) and emit corrupted (t_s, x, y, yaw, vx, wz)."""
-        if self._last_t is None or t_s < self._last_t:
-            self._last_t = t_s
+    def process(
+        self,
+        t_s: float,
+        vx: float,
+        wz: float,
+        *,
+        stamp_ns: int | None = None,
+    ) -> tuple[float, float, float, float, float, float] | None:
+        """Consume clean (t_s, vx, wz) and emit corrupted (orig_t_s, x, y, yaw, vx, wz)."""
+        res = self.process_stamped(
+            stamp_ns if stamp_ns is not None else int(round(t_s * 1e9)),
+            vx,
+            wz,
+            t_s=t_s,
+        )
+        if res is None:
+            return None
+        orig_t_s, _orig_ns, x, y, yaw, mv, mw = res
+        return (orig_t_s, x, y, yaw, mv, mw)
+
+    def process_stamped(
+        self,
+        stamp_ns: int,
+        vx: float,
+        wz: float,
+        *,
+        t_s: float | None = None,
+    ) -> tuple[float, int, float, float, float, float, float] | None:
+        """Emit (orig_t_s, orig_stamp_ns, x, y, yaw, vx, wz) preserving exact original stamp_ns."""
+        cur_t = float(t_s) if t_s is not None else stamp_ns * 1e-9
+        if self._last_t is None or cur_t < self._last_t:
+            self._last_t = cur_t
             self._x = 0.0
             self._y = 0.0
             self._yaw = 0.0
             self._burst_until = -math.inf
             self._delay_queue.clear()
-            return (t_s, 0.0, 0.0, 0.0, 0.0, 0.0)
+            sample = (cur_t, int(stamp_ns), 0.0, 0.0, 0.0, 0.0, 0.0)
+            if self.config.delay_samples > 0:
+                self._delay_queue.append(sample)
+                return None
+            return sample
 
-        dt = t_s - self._last_t
-        self._last_t = t_s
+        dt = cur_t - self._last_t
+        self._last_t = cur_t
         if dt <= 0.0:
             return None
 
@@ -75,13 +107,12 @@ class WheelErrorInjectorCore:
         v_left_true = vx - wz * half_nom
         v_right_true = vx + wz * half_nom
 
-        # Inverse of physical slip: wheel reports faster spin than ground travel.
         burst = 0.0
         if cfg.slip_burst_prob > 0.0:
-            if t_s < self._burst_until:
+            if cur_t < self._burst_until:
                 burst = cfg.slip_burst_scale
             elif self._rng.random() < cfg.slip_burst_prob * dt:
-                self._burst_until = t_s + cfg.slip_burst_duration_s
+                self._burst_until = cur_t + cfg.slip_burst_duration_s
                 burst = cfg.slip_burst_scale
 
         denom_l = max(0.2, 1.0 - cfg.longitudinal_slip_left - burst)
@@ -96,7 +127,6 @@ class WheelErrorInjectorCore:
             v_left_wheel = mean - inflated
             v_right_wheel = mean + inflated
 
-        # Encoder scale error + separation mismatch relative to configured model.
         v_left_meas = v_left_wheel * (1.0 + cfg.scale_error_left)
         v_right_meas = v_right_wheel * (1.0 + cfg.scale_error_right)
 
@@ -119,7 +149,7 @@ class WheelErrorInjectorCore:
             self._y -= radius * (math.cos(self._yaw + d_yaw) - math.cos(self._yaw))
         self._yaw = wrap_angle(self._yaw + d_yaw)
 
-        sample = (t_s, self._x, self._y, self._yaw, v_meas, w_meas)
+        sample = (cur_t, int(stamp_ns), self._x, self._y, self._yaw, v_meas, w_meas)
         if cfg.delay_samples > 0:
             self._delay_queue.append(sample)
             if len(self._delay_queue) <= cfg.delay_samples:
@@ -180,13 +210,19 @@ def main(args=None) -> None:
             )
 
         def _cb(self, msg: Odometry) -> None:
-            t_s = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-            result = self._core.process(t_s, msg.twist.twist.linear.x, msg.twist.twist.angular.z)
+            stamp_ns = int(msg.header.stamp.sec) * 1_000_000_000 + int(msg.header.stamp.nanosec)
+            result = self._core.process_stamped(
+                stamp_ns, msg.twist.twist.linear.x, msg.twist.twist.angular.z
+            )
             if result is None:
                 return
-            _, x, y, yaw, vx, wz = result
+            _, orig_stamp_ns, x, y, yaw, vx, wz = result
             out = Odometry()
-            out.header = msg.header
+            out.header.frame_id = msg.header.frame_id
+            # Preserve exact original measurement timestamp (do NOT overwrite with arrival time).
+            sec, nanosec = divmod(orig_stamp_ns, 1_000_000_000)
+            out.header.stamp.sec = int(sec)
+            out.header.stamp.nanosec = int(nanosec)
             out.child_frame_id = msg.child_frame_id
             out.pose.pose.position.x = x
             out.pose.pose.position.y = y
